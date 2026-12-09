@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "layers": [
+    {
+      "kind": "group",
+      "name": "RtDemoPanel",
+      "children": [
+        { "kind": "image", "name": "ImgDemoPanel=PNG", "asset": "assets/Panel.png", "x": 650, "y": 365 },
+        {
+          "kind": "group", "name": "text",
+          "children": [
+            { "kind": "text", "name": "TxtTitle=Text", "text": "离线生成示例", "x": 695, "y": 410, "box": [350, 50], "font": "MicrosoftYaHei", "size": 32, "color": "#F2F4F9", "tracking": 20, "leading": 38 },
+            { "kind": "text", "name": "TxtRank=Text", "text": "Rank 01", "x": 697, "y": 507, "font": "ArialMT", "size": 25, "color": "#96BDDE" }
+          ]
+        },
+        {
+          "kind": "group", "name": "RtConfirmAction",
+          "children": [
+            {
+              "kind": "group", "name": "BtnConfirm=Button",
+              "children": [
+                { "kind": "image", "name": "Normal", "asset": "assets/Normal.png", "x": 694, "y": 540 },
+                { "kind": "image", "name": "Pressed", "asset": "assets/Pressed.png", "x": 696, "y": 541 }
+              ]
+            },
+            { "kind": "group", "name": "text", "children": [
+              { "kind": "text", "name": "TxtConfirm=Text", "text": "确认", "x": 743, "y": 574, "font": "MicrosoftYaHei", "size": 23, "color": "#FFFFFF" }
+            ] }
+          ]
+        }
+      ]
+    },
+    { "kind": "image", "name": "Reference1=PNG", "asset": "assets/Reference.png", "x": 1600, "y": 90, "previewOnly": true }
+  ]
+}
