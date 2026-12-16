@@ -13,19 +13,66 @@ use crate::photocraft::PhotoCraft;
 use crate::psd::{MAX_FILE, Psd, Raster, Rect};
 use crate::{normalize, read_limited, sha256};
 
-const WIDTH: i32 = 1920;
-const HEIGHT: i32 = 1080;
-const CANVAS: Rect = Rect {
-    left: 0,
-    top: 0,
-    right: WIDTH,
-    bottom: HEIGHT,
-};
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Orientation {
+    Landscape,
+    Portrait,
+}
+
+/// 尺寸是设计像素。缺省横版兼容旧布局，显式宽高使用 PSD 读取器相同的边长与面积预算。
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Canvas {
+    #[serde(default, deserialize_with = "present")]
+    orientation: Option<Orientation>,
+    #[serde(default, deserialize_with = "present")]
+    width: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
+    height: Option<i32>,
+}
+
+// 只有缺省字段才能使用基准；上游传入 null 时要求修复规格。
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl Canvas {
+    fn resolve(&self) -> Result<Rect> {
+        let (width, height) = match (self.width, self.height) {
+            (None, None) => match self.orientation.unwrap_or(Orientation::Landscape) {
+                Orientation::Landscape => (1920, 1080),
+                Orientation::Portrait => (1080, 1920),
+            },
+            (Some(w), Some(h)) => (w, h),
+            _ => bail!("canvas.width 和 canvas.height 必须同时填写"),
+        };
+        ensure!(width > 0 && height > 0, "画布宽高必须为正整数");
+        let matches = match self.orientation {
+            Some(Orientation::Portrait) => width < height,
+            Some(Orientation::Landscape) => width > height,
+            None => true,
+        };
+        ensure!(matches, "画布方向与策划宽高冲突: {width}×{height}");
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        rect.dimensions().context("画布超出 PSD 可用尺寸")?;
+        Ok(rect)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
     version: u32,
+    #[serde(default)]
+    canvas: Canvas,
     layers: Vec<LayerPlan>,
 }
 
@@ -183,7 +230,8 @@ pub fn package(
     .context("读取布局 JSON")?;
     ensure!(layout.version == 1, "布局仅支持 version: 1");
     let mut count = 0;
-    validate(&layout.layers, "", None, 0, &mut count)?;
+    let canvas = layout.canvas.resolve()?;
+    validate(&layout.layers, "", None, 0, &mut count, canvas)?;
     let input_root =
         fs::canonicalize(asset_root.unwrap_or(path.parent().context("布局缺少父目录")?))
             .context("读取授权素材目录")?;
@@ -193,7 +241,7 @@ pub fn package(
     let mut client = PhotoCraft::start(executable, &work)?;
     client.request(
         "doc.new",
-        json!({"width": WIDTH, "height": HEIGHT, "resolution": 72, "background": "transparent"}),
+        json!({"width": canvas.right, "height": canvas.bottom, "resolution": 72, "background": "transparent"}),
     )?;
     let start = client.request("doc.inspect", json!({}))?;
     let blank = start["activeLayer"]
@@ -201,6 +249,7 @@ pub fn package(
         .context("不能定位新文档的空白层")?;
     let mut builder = Builder {
         client,
+        canvas,
         root: &input_root,
         work: &work,
         blank,
@@ -225,7 +274,12 @@ pub fn package(
     client.close().context("关闭 PhotoCraft 会话")?;
     let original_bytes = read_limited(&native_path, MAX_FILE)?;
     let original = Psd::read(&original_bytes).context("回读 PhotoCraft PSD")?;
-    ensure!(original.canvas == CANVAS, "生成器画布不符合 1920×1080");
+    ensure!(
+        original.canvas == canvas,
+        "生成器画布与布局不一致，期望 {}×{}",
+        canvas.right,
+        canvas.bottom
+    );
     verify_layers(&original, &original.layers, &expected, "")?;
     let stem = filename
         .strip_suffix(".psd")
@@ -250,7 +304,8 @@ pub fn package(
     Ok(json!({
         "inputSha256": sha256(&file_bytes), "psdSha256": sha256(&normalized_bytes),
         "writer": {"backend": "photocraft-cli", "executable": executable, "fullCanvasContentLayers": count,
-            "thumbnail": {"width": 480, "height": 270, "format": "jpeg"}, "preview": preview,
+            "canvas": {"width": canvas.right, "height": canvas.bottom, "resolution": 72},
+            "thumbnail": {"width": 480, "height": 270, "format": "jpeg", "fit": "contain"}, "preview": preview,
             "layerOrderVerified": true, "tyshAndPixelsPreserved": true},
         "assetRoot": input_root, "assets": assets, "digest": stats,
     }))
@@ -262,6 +317,7 @@ fn validate(
     parent: Option<&str>,
     depth: usize,
     count: &mut usize,
+    canvas: Rect,
 ) -> Result<()> {
     ensure!(!layers.is_empty(), "布局或组为空: {path:?}");
     ensure!(depth < 24, "布局嵌套最多 24 层");
@@ -302,7 +358,7 @@ fn validate(
                     name != "text" || parent.is_some(),
                     "text 必须属于组件图组: {full_path:?}"
                 );
-                validate(children, &full_path, Some(name), depth + 1, count)?;
+                validate(children, &full_path, Some(name), depth + 1, count, canvas)?;
             }
             LayerPlan::Image { x, y, size, .. } => {
                 ensure!(
@@ -311,9 +367,10 @@ fn validate(
                         || (kind == Kind::Unmarked && preview_only),
                     "图片必须有 =PNG/=JPG，或为按钮状态/previewOnly: {full_path:?}"
                 );
-                check_point(*x, *y)?;
+                check_point(canvas, *x, *y).with_context(|| format!("布局图层 {full_path:?}"))?;
                 if let Some([width, height]) = size {
-                    bounds(*x, *y, *width, *height)?;
+                    bounds(canvas, *x, *y, *width, *height)
+                        .with_context(|| format!("布局图层 {full_path:?}"))?;
                 }
             }
             LayerPlan::Text {
@@ -329,12 +386,21 @@ fn validate(
                 ..
             } => {
                 ensure!(
-                    in_text && kind == Kind::Text && base.starts_with("Txt"),
-                    "原生文字必须使用组件的 text/Txt…=Text: {full_path:?}"
+                    in_text
+                        && kind == Kind::Text
+                        && (base.starts_with("Txt") || base.starts_with("UInput")),
+                    "原生文字须为组件内的 text/Txt…=Text 或 text/UInput…=Text: {full_path:?}"
                 );
-                check_point(*x, *y)?;
+                check_point(canvas, *x, *y).with_context(|| format!("布局图层 {full_path:?}"))?;
                 if let Some([width, height]) = *text_box {
-                    bounds(*x, *y, u32::try_from(width)?, u32::try_from(height)?)?;
+                    bounds(
+                        canvas,
+                        *x,
+                        *y,
+                        u32::try_from(width)?,
+                        u32::try_from(height)?,
+                    )
+                    .with_context(|| format!("文字框 {full_path:?}"))?;
                 }
                 ensure!(
                     !text.trim().is_empty()
@@ -370,6 +436,7 @@ fn validate(
 
 struct Builder<'path> {
     client: PhotoCraft,
+    canvas: Rect,
     root: &'path Path,
     work: &'path Path,
     blank: u64,
@@ -433,7 +500,7 @@ impl Builder<'_> {
                 let asset_path = authorized_asset(self.root, asset)?;
                 let bytes = read_limited(&asset_path, 64 * 1024 * 1024)?;
                 let (pixels, resize) = source_image(bytes.as_slice(), &asset_path, *size)?;
-                let rect = bounds(*x, *y, pixels.width(), pixels.height())?;
+                let rect = bounds(self.canvas, *x, *y, pixels.width(), pixels.height())?;
                 let raster = Raster { rect, pixels }.trim()?.context("素材全透明")?;
                 self.serial += 1;
                 let image_path = self.work.join(format!("layer-{:04}.png", self.serial));
@@ -673,10 +740,15 @@ fn source_image(
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
+    let dimensions = ImageReader::with_format(Cursor::new(bytes), format).into_dimensions()?;
+    ensure!(
+        u64::from(dimensions.0) * u64::from(dimensions.1) <= 16_777_216,
+        "原件像素数超限"
+    );
     let pixels = reader
         .decode()
         .with_context(|| format!("解码素材 {}", path.display()))?
@@ -700,18 +772,23 @@ fn source_image(
     Ok((pixels, None))
 }
 
-fn check_point(x: i32, y: i32) -> Result<()> {
+fn check_point(canvas: Rect, x: i32, y: i32) -> Result<()> {
     ensure!(
-        (0..WIDTH).contains(&x) && (0..HEIGHT).contains(&y),
-        "定位超出 1920×1080: ({x}, {y})"
+        (0..canvas.right).contains(&x) && (0..canvas.bottom).contains(&y),
+        "定位超出 {}×{}: ({x}, {y})",
+        canvas.right,
+        canvas.bottom
     );
     Ok(())
 }
 
-fn bounds(x: i32, y: i32, width: u32, height: u32) -> Result<Rect> {
-    check_point(x, y)?;
+fn bounds(canvas: Rect, x: i32, y: i32, width: u32, height: u32) -> Result<Rect> {
+    check_point(canvas, x, y)?;
     ensure!(
-        width > 0 && height > 0 && width <= (WIDTH - x) as u32 && height <= (HEIGHT - y) as u32,
+        width > 0
+            && height > 0
+            && width <= (canvas.right - x) as u32
+            && height <= (canvas.bottom - y) as u32,
         "矩形超出画布: ({x}, {y}) {width}×{height}"
     );
     Ok(Rect {
@@ -752,5 +829,47 @@ fn join(parent: &str, name: &str) -> String {
         name.into()
     } else {
         format!("{parent}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canvas_legacy_portrait_custom_and_invalid() {
+        let old: Layout =
+            serde_json::from_str(include_str!("../examples/Demo.layout.json")).unwrap();
+        assert_eq!(
+            old.canvas.resolve().unwrap().dimensions().unwrap(),
+            (1920, 1080)
+        );
+        let parse = |data| {
+            serde_json::from_value::<Canvas>(data)
+                .map_err(anyhow::Error::from)
+                .and_then(|c| c.resolve())
+        };
+        let portrait = parse(json!({"orientation":"portrait"})).unwrap();
+        assert_eq!(portrait.dimensions().unwrap(), (1080, 1920));
+        assert!(bounds(portrait, 980, 1820, 100, 100).is_ok());
+        assert!(bounds(portrait, 980, 1820, 101, 100).is_err());
+        assert!(bounds(portrait, 0, 1810, 99, u32::MAX).is_err());
+        for (width, height) in [(1280, 720), (1440, 3200), (1024, 1024), (8192, 2048)] {
+            let canvas = parse(json!({"width":width, "height":height})).unwrap();
+            assert_eq!(canvas.dimensions().unwrap(), (width, height));
+        }
+        for invalid in [
+            json!({"width":0,"height":1}),
+            json!({"width":5000,"height":5000}),
+            json!({"height":1}),
+            json!({"width":null, "height":null}),
+            json!({"orientation":null}),
+            json!({"width":8193,"height":1}),
+            json!({"width":true,"height":640}),
+            json!({"width":300,"height":100,"orientation":"portrait"}),
+            json!({"orientation":"wrong"}),
+        ] {
+            assert!(parse(invalid).is_err());
+        }
     }
 }

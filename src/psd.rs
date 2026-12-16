@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use ag_psd::additional_info::{ReadCtx, text_keys};
+use ag_psd::descriptor::DescriptorValue;
 use ag_psd::psd::{LayerAdditionalInfo, LayerTextData, ReadOptions};
 use ag_psd::reader::PsdReader;
 use anyhow::{Context, Result, ensure};
@@ -11,6 +12,7 @@ pub const MAX_FILE: u64 = 768 * 1024 * 1024;
 const MAX_LAYERS: usize = 2048;
 const MAX_BLOCKS: usize = 4096;
 const MAX_DECODED: usize = 256 * 1024 * 1024;
+const SPECIAL_LAYER: &str = "无直接像素的特殊层";
 pub const MAX_DEPTH: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +57,16 @@ impl Rect {
             && self.right >= other.right
             && self.bottom >= other.bottom
     }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        let rect = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+    }
 }
 
 pub fn blank_rgba(width: u32, height: u32) -> Result<RgbaImage> {
@@ -80,8 +92,13 @@ impl Raster {
         else {
             return Ok(None);
         };
+        self.crop(rect).map(Some)
+    }
+
+    fn crop(self, rect: Rect) -> Result<Self> {
+        debug_assert!(self.rect.contains(rect));
         if rect == self.rect {
-            return Ok(Some(self));
+            return Ok(self);
         }
         let (width, height) = rect.dimensions()?;
         let crop = imageops::crop_imm(
@@ -93,7 +110,7 @@ impl Raster {
         );
         let mut pixels = blank_rgba(width, height)?;
         pixels.copy_from(&*crop, 0, 0)?;
-        Ok(Some(Self { rect, pixels }))
+        Ok(Self { rect, pixels })
     }
 
     pub fn pad(self, rect: Rect) -> Result<Self> {
@@ -186,9 +203,16 @@ pub struct Record<'data> {
     pub clipping: bool,
     pub backdrop_blend: bool,
     object_effects: Option<&'data [u8]>,
+    shape_cache: Option<SolidShape<'data>>,
     pixel_mask: Option<PixelMask>,
     section: u32,
     unsupported: Vec<String>,
+}
+
+struct SolidShape<'data> {
+    fill: &'data [u8],
+    mask: &'data [u8],
+    stroke: Option<&'data [u8]>,
 }
 
 #[derive(Clone, Copy)]
@@ -285,20 +309,20 @@ impl Record<'_> {
     }
 
     pub fn check_raster_renderable(&self, use_smart_object_cache: bool) -> Result<()> {
-        self.check_features(use_smart_object_cache, false)
+        self.check_features(use_smart_object_cache, |_| false)
     }
 
     fn check_features(
         &self,
         use_smart_object_cache: bool,
-        object_text_effects: bool,
+        supported: impl Fn(&str) -> bool,
     ) -> Result<()> {
         if !self.unsupported.is_empty() {
             let unsupported: Vec<_> = self
                 .unsupported
                 .iter()
                 .map(String::as_str)
-                .filter(|key| !object_text_effects || !matches!(*key, "lfx2" | "lrFX"))
+                .filter(|key| !supported(key))
                 .collect();
             ensure!(
                 unsupported.is_empty(),
@@ -321,6 +345,48 @@ impl Record<'_> {
         Ok(())
     }
 
+    pub fn shape_cache_color(&self) -> Result<Option<[u8; 3]>> {
+        let Some(shape) = &self.shape_cache else {
+            return Ok(None);
+        };
+        self.check_features(false, |key| {
+            matches!(
+                key,
+                "SoCo"
+                    | "vscg"
+                    | "vmsk"
+                    | "vsms"
+                    | "vowv"
+                    | "vogk"
+                    | "vstk"
+                    | "sn2P"
+                    | SPECIAL_LAYER
+            )
+        })?;
+        validate_shape_mask(shape.mask)?;
+        if let Some(stroke) = shape.stroke {
+            let stroke = crate::tysh::read_descriptor(stroke).context("读取形状描边配置")?;
+            ensure!(
+                stroke.class_id == "strokeStyle"
+                    && matches!(
+                        stroke.get("strokeEnabled"),
+                        Some(DescriptorValue::Boolean(false))
+                    )
+                    && matches!(
+                        stroke.get("fillEnabled"),
+                        Some(DescriptorValue::Boolean(true))
+                    ),
+                "离线形状缓存需要启用纯色填充且关闭矢量描边"
+            );
+        }
+        let fill = crate::tysh::read_descriptor(shape.fill).context("读取形状填充配置")?;
+        let [(key, DescriptorValue::Descriptor(color))] = fill.items.as_slice() else {
+            anyhow::bail!("离线形状缓存只支持单一纯色填充");
+        };
+        ensure!(key == "Clr ", "离线形状缓存缺少填充颜色");
+        Ok(Some(crate::effects::rgb_color(color)?))
+    }
+
     pub fn active_mask_rect(&self) -> Option<Rect> {
         self.pixel_mask
             .filter(|mask| !mask.disabled)
@@ -330,7 +396,7 @@ impl Record<'_> {
     pub fn text_stroke(&self, allow: bool) -> Result<Option<crate::effects::TextStroke>> {
         if let Some(data) = self.object_effects.filter(|_| allow && self.tysh.is_some()) {
             ensure!(self.pixel_mask.is_none(), "文字层暂不支持像素蒙版");
-            self.check_features(false, true)?;
+            self.check_features(false, |key| matches!(key, "lfx2" | "lrFX"))?;
             // lfx2 is the modern style descriptor. An lrFX block may accompany it for legacy readers.
             return crate::effects::read_text_stroke(data).context("读取 Photoshop 文字图层样式");
         }
@@ -416,7 +482,29 @@ impl Record<'_> {
     }
 
     pub fn rendered(&self) -> Result<Option<Raster>> {
-        let mut raster = self.rgba()?;
+        self.apply_visibility(self.rgba()?)
+    }
+
+    pub fn rendered_shape_cache(&self, canvas: Rect, color: [u8; 3]) -> Result<Option<Raster>> {
+        ensure!(
+            self.channels.iter().any(|channel| channel.id == -1),
+            "形状缓存缺少透明度通道"
+        );
+        let raster = self.rgba().context("解码形状图层像素缓存")?;
+        let mut visible = false;
+        for pixel in raster.pixels.pixels().filter(|pixel| pixel[3] != 0) {
+            visible = true;
+            ensure!(pixel.0[..3] == color, "形状缓存的像素与填充颜色不一致");
+        }
+        ensure!(visible, "形状图层的像素缓存没有可见像素");
+        // Photoshop merges an isolated shape within a document the size of the source canvas.
+        let Some(rect) = raster.rect.intersection(canvas) else {
+            return Ok(None);
+        };
+        self.apply_visibility(raster.crop(rect)?)
+    }
+
+    fn apply_visibility(&self, mut raster: Raster) -> Result<Option<Raster>> {
         let opacity = u32::from(self.opacity) * u32::from(self.fill_opacity);
         let full_opacity = 255 * 255;
         if let Some(mask) = self.pixel_mask.filter(|mask| !mask.disabled) {
@@ -434,6 +522,42 @@ impl Record<'_> {
         }
         raster.trim()
     }
+}
+
+fn validate_shape_mask(bytes: &[u8]) -> Result<()> {
+    let mut mask = Reader::new(bytes);
+    ensure!(
+        mask.u32()? == 3 && mask.u32()? & !2 == 0,
+        "形状图层的矢量蒙版格式或状态不支持离线缓存"
+    );
+    // Photoshop pads some vector mask blocks to a four-byte boundary.
+    let (paths, padding) = mask.remaining().as_chunks::<26>();
+    ensure!(matches!(padding, [] | [0, 0]), "形状图层的矢量蒙版长度无效");
+    let mut closed_path = false;
+    let mut remaining_knots = 0;
+    let mut first_knot_selector = 0;
+    for path in paths {
+        let selector = u16::from_be_bytes([path[0], path[1]]);
+        match selector {
+            0 | 3 if remaining_knots == 0 => {
+                remaining_knots = u16::from_be_bytes([path[2], path[3]]);
+                ensure!(remaining_knots > 0, "形状图层的矢量子路径没有锚点");
+                first_knot_selector = selector + 1;
+                closed_path |= selector == 0;
+            }
+            1 | 2 | 4 | 5
+                if remaining_knots > 0
+                    && (first_knot_selector..=first_knot_selector + 1).contains(&selector) =>
+            {
+                remaining_knots -= 1;
+            }
+            6..=8 if remaining_knots == 0 => {}
+            _ => anyhow::bail!("形状图层的矢量路径记录无效"),
+        }
+    }
+    ensure!(remaining_knots == 0, "形状图层的矢量路径锚点数量不足");
+    ensure!(closed_path, "形状图层的矢量蒙版缺少闭合路径");
+    Ok(())
 }
 
 pub(crate) struct Reader<'data> {
@@ -558,6 +682,9 @@ fn parse_record<'data>(reader: &mut Reader<'data>) -> Result<Record<'data>> {
     let mut tysh = None;
     let mut smart_object = false;
     let mut object_effects = None;
+    let mut shape_fill = None;
+    let mut shape_mask = None;
+    let mut shape_stroke = None;
     let mut fill_opacity = None;
     let mut section = 0;
     let mut group_blend = None;
@@ -617,7 +744,19 @@ fn parse_record<'data>(reader: &mut Reader<'data>) -> Result<Record<'data>> {
             b"lyid" => layer_id = Some(Reader::new(bytes).i32()?),
             b"lspf" | b"lclr" | b"shmd" | b"fxrp" | b"clbl" | b"lyvr" | b"lnsr" | b"lmgm"
             | b"tsly" | b"lspc" => {}
-            _ => unsupported.push(String::from_utf8_lossy(&key).into_owned()),
+            key => {
+                let repeated = match key {
+                    b"SoCo" | b"vscg" => shape_fill.replace((*key, bytes)).is_some(),
+                    b"vmsk" | b"vsms" => shape_mask.replace(bytes).is_some(),
+                    b"vstk" => shape_stroke.replace(bytes).is_some(),
+                    _ => false,
+                };
+                let name = String::from_utf8_lossy(key);
+                if repeated {
+                    unsupported.push(format!("重复 PSD 特性 {name}"));
+                }
+                unsupported.push(name.into_owned());
+            }
         }
     }
     ensure!(
@@ -636,13 +775,35 @@ fn parse_record<'data>(reader: &mut Reader<'data>) -> Result<Record<'data>> {
         ));
     }
     if section == 0 && flags & 0x18 == 0x18 {
-        unsupported.push("无直接像素的特殊层".into());
+        unsupported.push(SPECIAL_LAYER.into());
     }
     let fill_opacity = fill_opacity.unwrap_or(255);
     if fill_opacity != 255 && (section != 0 || tysh.is_some()) {
         unsupported.push("仅支持普通像素层的填充不透明度 (iOpa)".into());
     }
     let mask_channel = channels.iter().any(|channel| channel.id == -2);
+    let shape_cache = if section == 0
+        && flags & 0x18 == 0x18
+        && tysh.is_none()
+        && !smart_object
+        && mask_data.is_empty()
+        && !mask_channel
+        && fill_opacity == 255
+        && let (Some((key, fill)), Some(mask)) = (shape_fill, shape_mask)
+    {
+        let descriptor = match &key {
+            b"SoCo" => Some(fill),
+            b"vscg" if shape_stroke.is_some() => fill.strip_prefix(b"SoCo"),
+            _ => None,
+        };
+        descriptor.map(|fill| SolidShape {
+            fill,
+            mask,
+            stroke: shape_stroke,
+        })
+    } else {
+        None
+    };
     let pixel_mask = if mask_data.is_empty() && !mask_channel {
         None
     } else if section != 0 || tysh.is_some() || channels.iter().any(|channel| channel.id == -3) {
@@ -680,6 +841,7 @@ fn parse_record<'data>(reader: &mut Reader<'data>) -> Result<Record<'data>> {
         clipping: clipping != 0,
         backdrop_blend,
         object_effects,
+        shape_cache,
         pixel_mask,
         section,
         unsupported,

@@ -243,13 +243,28 @@ pub fn verify(original: &Psd<'_>, normalized: &Psd<'_>) -> Result<usize> {
     Ok(count)
 }
 
-fn thumbnail_resource(image: &RgbImage) -> Result<Vec<u8>> {
-    let thumbnail = imageops::resize(
-        image,
-        PREVIEW_WIDTH,
-        PREVIEW_HEIGHT,
-        imageops::FilterType::Triangle,
+/// 固定 JPEG 资源框，内部按画布宽高比缩放并居中，不拉伸竖稿或超宽稿。
+fn fit_thumbnail(image: &RgbImage) -> RgbImage {
+    let scale = (f64::from(PREVIEW_WIDTH) / f64::from(image.width()))
+        .min(f64::from(PREVIEW_HEIGHT) / f64::from(image.height()));
+    let width = ((f64::from(image.width()) * scale).round() as u32).max(1);
+    let height = ((f64::from(image.height()) * scale).round() as u32).max(1);
+    let fitted = imageops::resize(image, width, height, imageops::FilterType::Triangle);
+    if width == PREVIEW_WIDTH && height == PREVIEW_HEIGHT {
+        return fitted;
+    }
+    let mut result = RgbImage::from_pixel(PREVIEW_WIDTH, PREVIEW_HEIGHT, Rgb([255; 3]));
+    imageops::replace(
+        &mut result,
+        &fitted,
+        i64::from((PREVIEW_WIDTH - width) / 2),
+        i64::from((PREVIEW_HEIGHT - height) / 2),
     );
+    result
+}
+
+fn thumbnail_resource(image: &RgbImage) -> Result<Vec<u8>> {
+    let thumbnail = fit_thumbnail(image);
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&thumbnail)?;
     let width_bytes = (PREVIEW_WIDTH * 24).div_ceil(32) * 4;
@@ -274,6 +289,28 @@ fn thumbnail_resource(image: &RgbImage) -> Result<Vec<u8>> {
         res.push(0);
     }
     Ok(res)
+}
+
+#[cfg(test)]
+#[test]
+fn thumbnail_centers_portrait_and_ultrawide_content() {
+    for (w, h, x, y) in [
+        (108, 192, 164, 0),
+        (800, 200, 0, 75),
+        (160, 90, 0, 0),
+        (1, 8192, 239, 0),
+    ] {
+        let original = RgbImage::from_pixel(w, h, Rgb([0; 3]));
+        let fitted = fit_thumbnail(&original);
+        assert_eq!(fitted.dimensions(), (480, 270));
+        assert_eq!(*fitted.get_pixel(x, y), Rgb([0; 3]));
+        if x > 0 {
+            assert_eq!(*fitted.get_pixel(x - 1, y), Rgb([255; 3]));
+        }
+        if y > 0 {
+            assert_eq!(*fitted.get_pixel(x, y - 1), Rgb([255; 3]));
+        }
+    }
 }
 
 fn unmatte(channel: u8, alpha: u8) -> u8 {

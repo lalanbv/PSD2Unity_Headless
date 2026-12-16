@@ -5,7 +5,7 @@ set "PSD2UI_PACKAGE_EXIT=1"
 pushd "%~dp0"
 if errorlevel 1 goto finish
 
-powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command ^
     "$ErrorActionPreference = 'Stop';" ^
     "if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {" ^
     "    throw 'Cargo is required. Install Rust 1.88 or later with the Windows x64 MSVC toolchain.'" ^

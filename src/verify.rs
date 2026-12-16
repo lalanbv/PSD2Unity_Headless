@@ -72,8 +72,8 @@ pub fn compare(reference: &Path, candidate: &Path, bytes: bool) -> Result<usize>
         budget = budget
             .checked_sub(u64::from(size.0) * u64::from(size.1))
             .context("验收切图总像素超限")?;
-        let original = decode(&original_assets.join(name), size)?;
-        let actual = decode(&actual_assets.join(name), size)?;
+        let original = decode_sprite(&original_assets.join(name), size)?;
+        let actual = decode_sprite(&actual_assets.join(name), size)?;
         ensure!(original == actual, "切图解码 RGBA 像素不同: {name}");
     }
     if bytes {
@@ -442,7 +442,7 @@ fn inventory(root: &Path, expected: &Sprites) -> Result<()> {
     Ok(())
 }
 
-fn decode(path: &Path, size: (u32, u32)) -> Result<RgbaImage> {
+pub(crate) fn decode_sprite(path: &Path, size: (u32, u32)) -> Result<RgbaImage> {
     let data = package_file(path, IMAGE_LIMIT)?;
     let format = if path.extension().is_some_and(|ext| ext == "png") {
         ImageFormat::Png

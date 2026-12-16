@@ -1,4 +1,6 @@
+use ag_psd::descriptor::{Descriptor, read_version_and_descriptor};
 use ag_psd::psd::LayerTextData;
+use ag_psd::reader::PsdReader;
 use ag_psd::{EngineValue, parse_engine_data, text::decode_engine_data};
 use anyhow::{Result, anyhow, bail, ensure};
 
@@ -31,19 +33,19 @@ pub fn validate(bytes: &[u8]) -> Result<Option<&[u8]>> {
     Ok(engine)
 }
 
-pub fn validate_effects(bytes: &[u8]) -> Result<()> {
+pub fn read_descriptor(bytes: &[u8]) -> Result<Descriptor> {
+    ensure!(bytes.len() <= 1024 * 1024, "PSD 描述符过大");
     let mut reader = Reader::new(bytes);
-    ensure!(
-        reader.u32()? == 0 && reader.u32()? == 16,
-        "图层样式描述符版本无效"
-    );
+    ensure!(reader.u32()? == 16, "PSD 描述符版本无效");
     let mut budget = MAX_FIELDS;
     descriptor(&mut reader, 0, &mut budget)?;
     ensure!(
         reader.remaining().iter().all(|byte| *byte == 0),
-        "图层样式尾部无效"
+        "PSD 描述符尾部无效"
     );
-    Ok(())
+    Ok(read_version_and_descriptor(&mut PsdReader::new(
+        bytes, None, None,
+    ))?)
 }
 
 // Photoshop can omit a run's fill or size when it inherits from the normal sheet.

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ag_psd::psd::{
-    BlendMode, Layer, LayerAdditionalInfo, LayerMaskData, PixelData, PlacedLayer, PlacedLayerType,
-    Psd, WriteOptions,
+    BezierKnot, BezierPath, BlendMode, BooleanOperation, Color, FillRule, Layer,
+    LayerAdditionalInfo, LayerMaskData, LayerVectorMask, PixelData, PlacedLayer, PlacedLayerType,
+    Psd, Rgb, VectorContent, VectorStroke, WriteOptions,
 };
 use ag_psd::writer::write_psd;
 use image::Rgba;
@@ -725,6 +726,170 @@ fn smart_object_cache_requires_project_safe_opt_in_and_visible_pixels() {
             .any(|line| line.contains("ImgMultiply=PNG") && line.contains("混合模式"))
     );
     assert!(!temp.path().join("Empty").exists());
+}
+
+#[test]
+fn dropped_solid_shape_uses_saved_pixels_at_canvas_coordinates() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("Shape.psd");
+    let mut layer = solid_shape("ImgTile=PNG", [26, 50, 110, 201], false);
+    layer.opacity = Some(200.0 / 255.0);
+    fixture(&input, vec![layer]);
+    let original = fs::read(&input).unwrap();
+
+    success(cli().arg("drop").arg(temp.path()).output().unwrap());
+
+    let shape = json_file(temp.path().join("Shape.psd-structure.json"));
+    assert_eq!(shape["children"][0]["offset"], json!({"left": 0, "top": 3}));
+    let sprite = image::open(temp.path().join("Shape.psd-assets/Tile.png"))
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(sprite.dimensions(), (3, 2));
+    assert_eq!(sprite.into_raw(), [26, 50, 110, 158].repeat(6));
+    let manifest = json_file(temp.path().join("export-manifest.json"));
+    assert_eq!(manifest["profile"], "project-complete");
+    assert_eq!(manifest["validation"]["photoshop"], "not-run");
+    assert!(
+        manifest["details"]["digest"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "vector_shape_cache" && item["layer"] == "ImgTile=PNG")
+    );
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn rejected_shape_caches_fail_only_their_own_psd() {
+    let temp = tempfile::tempdir().unwrap();
+    let rejected = temp.path().join("Complex.psd");
+    let valid = temp.path().join("Simple.psd");
+    let mut malformed = solid_shape("ImgMalformed=PNG", [26, 50, 110, 201], false);
+    malformed
+        .additional_info
+        .vector_mask
+        .as_mut()
+        .unwrap()
+        .paths[0]
+        .knots
+        .clear();
+    fixture(
+        &rejected,
+        vec![
+            solid_shape("ImgStroke=PNG", [26, 50, 110, 201], true),
+            solid_shape("ImgWrongColor=PNG", [30, 55, 120, 201], false),
+            solid_shape("ImgEmpty=PNG", [26, 50, 110, 0], false),
+            malformed,
+        ],
+    );
+    fixture(
+        &valid,
+        vec![solid_shape("ImgGood=PNG", [26, 50, 110, 201], false)],
+    );
+    let output = temp.path().join("output");
+    let result = cli()
+        .args(["export", "--offline", "--out"])
+        .arg(&output)
+        .arg(temp.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(result.status.code(), Some(1));
+    let report = json_file(output.join("batch-report.json"));
+    assert_eq!(report["failed"], 1, "{report:#}");
+    assert_eq!(report["succeeded"], 1, "{report:#}");
+    let error = report["entries"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("ImgStroke=PNG") && error.contains("关闭矢量描边"),
+        "{error}"
+    );
+    assert!(
+        error.contains("ImgWrongColor=PNG") && error.contains("与填充颜色不一致"),
+        "{error}"
+    );
+    assert!(
+        error.contains("ImgEmpty=PNG") && error.contains("没有可见像素"),
+        "{error}"
+    );
+    assert!(
+        error.contains("ImgMalformed=PNG") && error.contains("矢量子路径没有锚点"),
+        "{error}"
+    );
+    assert!(!output.join("Complex").exists());
+    assert!(output.join("Simple/Simple.psd-assets/Good.png").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn photoshop_is_skipped_when_another_layer_has_a_structural_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("Mixed.psd");
+    let output = temp.path().join("output");
+    let mut native = solid_shape("ImgStroke=PNG", [26, 50, 110, 201], true);
+    native.additional_info.id = Some(7.0);
+    fixture(
+        &input,
+        vec![
+            native,
+            group(
+                "BtnWarp=Button",
+                vec![image("Pressed", 1, 1, 2, [21, 32, 45, 255], false)],
+            ),
+        ],
+    );
+    let result = cli()
+        .args([
+            "export",
+            "--profile",
+            "project-complete",
+            "--photoshop",
+            "--out",
+        ])
+        .arg(&output)
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let report = json_file(output.join("batch-report.json"));
+    let error = report["entries"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("ImgStroke=PNG") && error.contains("关闭矢量描边"),
+        "{error}"
+    );
+    assert!(error.contains("按钮缺少 Normal 状态"), "{error}");
+    assert!(!error.contains("Photoshop 回退失败"), "{error}");
+    assert!(!output.join("Mixed").exists());
+}
+
+fn solid_shape(name: &str, cache: [u8; 4], stroke_enabled: bool) -> Layer {
+    let mut layer = image(name, -1, 3, 4, cache, false);
+    let corners = [(-1.0, 3.0), (3.0, 3.0), (3.0, 5.0), (-1.0, 5.0)];
+    layer.additional_info.vector_mask = Some(LayerVectorMask {
+        paths: vec![BezierPath {
+            open: false,
+            operation: Some(BooleanOperation::Combine),
+            knots: corners
+                .into_iter()
+                .map(|(x, y)| BezierKnot {
+                    linked: false,
+                    points: [x / 16.0, y / 12.0].repeat(3),
+                })
+                .collect(),
+            fill_rule: FillRule::EvenOdd,
+        }],
+        ..Default::default()
+    });
+    layer.additional_info.vector_fill = Some(VectorContent::Color(Color::Rgb(Rgb {
+        r: 26.0,
+        g: 50.0,
+        b: 110.0,
+    })));
+    layer.additional_info.vector_stroke = Some(VectorStroke {
+        stroke_enabled: Some(stroke_enabled),
+        fill_enabled: Some(true),
+        ..Default::default()
+    });
+    layer
 }
 
 #[test]
@@ -1618,6 +1783,64 @@ fn competing_runs_cannot_overwrite_the_same_output_directory() {
         fs::read(input).unwrap(),
         fs::read(out.join("Screen/Screen.psd")).unwrap()
     );
+}
+
+#[test]
+#[ignore = "需设置 PSD2UI_TEST_PHOTOCRAFT，安装微软雅黑和 Arial"]
+fn photocraft_preserves_portrait_and_custom_canvas_per_input() {
+    let executable = std::env::var_os("PSD2UI_TEST_PHOTOCRAFT").unwrap();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let temporary = tempfile::tempdir().unwrap();
+    let out = temporary.path().join("output");
+    let specs = [
+        ("Portrait", json!({"orientation": "portrait"}), 1080, 1920),
+        ("Wide", json!({"width": 2340, "height": 1080}), 2340, 1080),
+        ("Square", json!({"width": 768, "height": 768}), 768, 768),
+    ];
+    let mut command = cli();
+    command.args(["build", "--profile", "project-complete"]);
+    for (name, canvas, width, height) in &specs {
+        let file = temporary.path().join(format!("{name}.layout.json"));
+        let layout = json!({"version": 1, "canvas":canvas, "layers":[{
+            "kind":"group", "name":"Panel", "children":[
+                {"kind":"image","name":"ImgNormal=PNG","asset":"assets/Normal.png","x":width-160,"y":height-80},
+                {"kind":"group","name":"text","children":[{"kind":"text","name":"UInputCode=Text",
+                    "x":width-140,"y":height-50,"text":"确认","font":"MicrosoftYaHei","size":24,"color":"#FFFFFF"}]}
+            ]
+        }]});
+        fs::write(&file, serde_json::to_vec(&layout).unwrap()).unwrap();
+        command.arg(file);
+    }
+    success(
+        command
+            .arg("--asset-root")
+            .arg(&examples)
+            .arg("--photocraft")
+            .arg(&executable)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap(),
+    );
+    for (name, _, width, height) in specs {
+        let dir = out.join(name);
+        let manifest = json_file(dir.join("export-manifest.json"));
+        let json = json_file(dir.join(format!("{name}.psd-structure.json")));
+        assert_eq!(json["size"], json!({"width":width, "height":height}));
+        assert_eq!(json["options"]["psdCoordinates"], true);
+        assert_eq!(
+            manifest["details"]["writer"]["canvas"],
+            json!({"width":width,"height":height,"resolution":72})
+        );
+        assert_eq!(manifest["details"]["digest"]["textLayers"], 1);
+        let input = &json["children"][0]["children"][0]["children"][0];
+        assert_eq!(input["name"], "UInputCode");
+        assert_eq!(input["type"], "text");
+        assert_eq!(
+            image::image_dimensions(dir.join(format!("{name}.png"))).unwrap(),
+            (width, height)
+        );
+    }
 }
 
 #[test]

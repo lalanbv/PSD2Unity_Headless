@@ -7,7 +7,7 @@ use std::path::Path;
 use ag_psd::psd::{
     Color, Justification, LayerTextData, Orientation, TextShapeType, TextStyle, WarpStyle,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum;
 use image::{
     ExtendedColorType, ImageEncoder, Rgb, RgbImage, RgbaImage, codecs::jpeg::JpegEncoder,
@@ -94,20 +94,49 @@ pub struct Stats {
 }
 
 #[derive(Debug)]
-pub struct LayerErrors(Vec<String>);
+pub struct LayerErrors(Vec<(String, anyhow::Error)>);
+
+impl LayerErrors {
+    pub fn can_render_with_photoshop(&self) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|(_, error)| error.is::<PhotoshopRequired>())
+    }
+}
 
 impl std::fmt::Display for LayerErrors {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "本稿有 {} 处图层导出错误\n  - {}",
-            self.0.len(),
-            self.0.join("\n  - ")
-        )
+        write!(formatter, "本稿有 {} 处图层导出错误", self.0.len())?;
+        for (path, error) in &self.0 {
+            write!(formatter, "\n  - 图层 {path:?} {error:#}")?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for LayerErrors {}
+
+#[derive(Debug)]
+struct PhotoshopRequired;
+
+impl std::fmt::Display for PhotoshopRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("可使用 --photoshop 渲染")
+    }
+}
+
+#[derive(Debug)]
+struct PixelBudgetExceeded;
+
+impl std::fmt::Display for PixelBudgetExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("单稿导出像素处理预算超限")
+    }
+}
+
+impl std::error::Error for PixelBudgetExceeded {}
 
 #[derive(Debug)]
 pub struct NoExportableLayers;
@@ -1121,14 +1150,7 @@ pub fn write_json_to(output: impl Write, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn digest(psd: &Psd<'_>, directory: &Path, filename: &str, options: &Options) -> Result<Stats> {
-    digest_with_rendering(
-        psd,
-        directory,
-        filename,
-        options,
-        &Requests::default(),
-        None,
-    )
+    digest_with_rendering(psd, directory, filename, options, None, None)
 }
 
 pub fn digest_with_rendering(
@@ -1136,7 +1158,7 @@ pub fn digest_with_rendering(
     directory: &Path,
     filename: &str,
     options: &Options,
-    requests: &Requests,
+    requests: Option<&Requests>,
     rendering: Option<&Rendering>,
 ) -> Result<Stats> {
     let assets = directory.join(format!("{filename}-assets"));
@@ -1172,11 +1194,6 @@ pub fn digest_with_rendering(
         );
     }
     let mut children = digester.walk(&psd.layers, "", "", infer, false);
-    for diagnostic in &digester.stats.diagnostics {
-        if matches!(diagnostic.code, "skipped_reference" | "smart_object_cache") {
-            eprintln!("  警告: 图层 {:?} {}", diagnostic.layer, diagnostic.message);
-        }
-    }
     if !digester.errors.is_empty() {
         return Err(LayerErrors(digester.errors).into());
     }
@@ -1241,6 +1258,14 @@ pub fn digest_with_rendering(
             ),
         )?;
     }
+    for diagnostic in &digester.stats.diagnostics {
+        if matches!(
+            diagnostic.code,
+            "skipped_reference" | "smart_object_cache" | "vector_shape_cache"
+        ) {
+            eprintln!("  警告: 图层 {:?} {}", diagnostic.layer, diagnostic.message);
+        }
+    }
     let stats = digester.stats;
     Ok(stats)
 }
@@ -1271,13 +1296,20 @@ struct Digester<'psd, 'data> {
     assets: &'psd Path,
     options: &'psd Options,
     stats: Stats,
-    errors: Vec<String>,
+    errors: Vec<(String, anyhow::Error)>,
     files: BTreeMap<String, String>,
     folders: BTreeMap<String, String>,
     group_bounds: Vec<GroupBounds>,
     remaining_pixels: u64,
-    requests: &'psd Requests,
+    requests: Option<&'psd Requests>,
     rendering: Option<&'psd Rendering>,
+}
+
+struct Siblings<'path> {
+    source_parent: &'path str,
+    resource_parent: &'path str,
+    names: BTreeSet<String>,
+    paths: SiblingPaths,
 }
 
 #[derive(Default)]
@@ -1368,7 +1400,7 @@ impl Digester<'_, '_> {
         self.remaining_pixels = self
             .remaining_pixels
             .checked_sub(u64::from(width) * u64::from(height))
-            .context("单稿导出像素处理预算超限")?;
+            .ok_or(PixelBudgetExceeded)?;
         Ok(())
     }
 
@@ -1380,8 +1412,8 @@ impl Digester<'_, '_> {
         });
     }
 
-    fn layer_error(&mut self, path: &str, error: impl std::fmt::Display) {
-        self.errors.push(format!("图层 {path:?} {error:#}"));
+    fn layer_error(&mut self, path: &str, error: anyhow::Error) {
+        self.errors.push((path.to_owned(), error));
     }
 
     fn excluded(&mut self, path: &str, record: &Record<'_>) -> bool {
@@ -1419,8 +1451,12 @@ impl Digester<'_, '_> {
         toggle: bool,
     ) -> Vec<Node> {
         let mut nodes = Vec::new();
-        let mut names = BTreeSet::new();
-        let mut paths = SiblingPaths::default();
+        let mut siblings = Siblings {
+            source_parent: parent,
+            resource_parent,
+            names: BTreeSet::new(),
+            paths: SiblingPaths::default(),
+        };
         let scroll_widget = self.options.profile.is_complete() && is_scroll_widget(parent);
         for (index, layer) in layers.iter().enumerate() {
             let record = &self.psd.records[layer.record];
@@ -1435,11 +1471,8 @@ impl Digester<'_, '_> {
             let node = match self.node(
                 layer,
                 &path,
-                resource_parent,
-                &mut paths,
-                &mut names,
+                &mut siblings,
                 &layers[index + 1..],
-                parent,
                 infer || state,
                 hidden_state,
             ) {
@@ -1451,9 +1484,9 @@ impl Digester<'_, '_> {
                 }
             };
             if self.options.profile == Profile::ProjectSafe
-                && !names.insert(node.name.to_uppercase())
+                && !siblings.names.insert(node.name.to_uppercase())
             {
-                self.layer_error(&path, "同级节点名称冲突");
+                self.layer_error(&path, anyhow!("同级节点名称冲突"));
                 continue;
             }
             if let (Some(group), Some(rect)) = (self.group_bounds.last_mut(), node.bounds) {
@@ -1486,11 +1519,8 @@ impl Digester<'_, '_> {
         &mut self,
         layer: &Layer,
         path: &str,
-        resource_parent: &str,
-        paths: &mut SiblingPaths,
-        names: &mut BTreeSet<String>,
+        siblings: &mut Siblings<'_>,
         below: &[Layer],
-        parent: &str,
         infer: bool,
         hidden_state: bool,
     ) -> Result<Option<Node>> {
@@ -1569,7 +1599,7 @@ impl Digester<'_, '_> {
         }
         let mut name = base.replace(['{', '}', '|'], "_");
         if profile.is_complete() {
-            name = unique_project_name(project_name(&name), kind, names);
+            name = unique_project_name(project_name(&name), kind, &mut siblings.names);
             if unnamed_text {
                 self.warn(
                     "unnamed_legacy_text",
@@ -1611,8 +1641,11 @@ impl Digester<'_, '_> {
             Vec::new()
         };
         // Reserve the legacy state names as well, so unrelated cuts keep their existing paths.
-        let segment = paths.reserve(segment, kind, &states, profile, !named_states.is_empty())?;
-        let relative = join(resource_parent, &segment);
+        let segment =
+            siblings
+                .paths
+                .reserve(segment, kind, &states, profile, !named_states.is_empty())?;
+        let relative = join(siblings.resource_parent, &segment);
         let button_paths = if named_states.is_empty() {
             BTreeMap::new()
         } else {
@@ -1710,7 +1743,7 @@ impl Digester<'_, '_> {
                     "离线无法复现 Photoshop JPEG 编码，请用 Photoshop 或 project-safe 近似质量导出"
                 );
                 let error_count = self.errors.len();
-                let raster = self.render_cut(layer, path, below, parent, infer)?;
+                let raster = self.render_cut(layer, path, below, siblings.source_parent, infer)?;
                 if self.errors.len() != error_count {
                     return Ok(None);
                 }
@@ -1893,11 +1926,30 @@ impl Digester<'_, '_> {
         parent: &str,
         infer: bool,
     ) -> Result<Option<Raster>> {
-        let error = match self.render(layer, path, None) {
-            Err(error) if self.options.profile.is_complete() => error,
+        let record = &self.psd.records[layer.record];
+        let result = (|| {
+            if self.options.profile.is_complete()
+                && let Some(color) = record.shape_cache_color()?
+            {
+                self.charge_pixels(record.rect)?;
+                let raster = record.rendered_shape_cache(self.psd.canvas, color)?;
+                self.warn(
+                    "vector_shape_cache",
+                    path,
+                    "已使用 PSD 保存的纯色形状像素缓存",
+                );
+                return Ok(raster);
+            }
+            self.render(layer, path, None)
+        })();
+        let error = match result {
+            Err(error)
+                if self.options.profile.is_complete() && !error.is::<PixelBudgetExceeded>() =>
+            {
+                error
+            }
             result => return result,
         };
-        let record = &self.psd.records[layer.record];
         if let Some(rendering) = self.rendering {
             let raster = rendering.raster(layer.record)?;
             if let Some(raster) = &raster {
@@ -1914,6 +1966,9 @@ impl Digester<'_, '_> {
             );
             return Ok(raster);
         }
+        let Some(requests) = self.requests else {
+            return Err(error);
+        };
         let mut backdrop = Vec::new();
         let mut excluded = BTreeSet::new();
         self.collect_render_exclusions(&layer.children, path, &mut excluded)?;
@@ -1946,7 +2001,7 @@ impl Digester<'_, '_> {
                 "混合图层缺少参与导出的底图：{error:#}"
             );
         }
-        self.requests.add(
+        requests.add(
             layer.record,
             record
                 .layer_id
@@ -1954,7 +2009,7 @@ impl Digester<'_, '_> {
             backdrop,
             excluded,
         );
-        Err(error).context("可使用 --photoshop 渲染")
+        Err(error).context(PhotoshopRequired)
     }
 
     fn collect_render_exclusions(
@@ -2104,7 +2159,7 @@ impl Digester<'_, '_> {
                 if self.options.profile.is_digest() {
                     self.layer_error(
                         &child_path,
-                        format!("Digest 按钮内存在非状态图层。{message}"),
+                        anyhow!("Digest 按钮内存在非状态图层。{message}"),
                     );
                 } else if !record.hidden && is_reference(&record.name) {
                     self.warn(
@@ -2120,7 +2175,7 @@ impl Digester<'_, '_> {
             if !seen_states.insert(state) {
                 self.layer_error(
                     &child_path,
-                    format!("重复按钮状态 {state}。每种状态应只有一层"),
+                    anyhow!("重复按钮状态 {state}。每种状态应只有一层"),
                 );
                 continue;
             }
@@ -2130,7 +2185,7 @@ impl Digester<'_, '_> {
                 Ok(_) if self.errors.len() != state_errors => continue,
                 Ok(Some(raster)) => raster,
                 Ok(None) => {
-                    self.layer_error(&child_path, format!("按钮状态 {state} 无非透明像素"));
+                    self.layer_error(&child_path, anyhow!("按钮状态 {state} 无非透明像素"));
                     continue;
                 }
                 Err(error) => {
@@ -2150,9 +2205,15 @@ impl Digester<'_, '_> {
             rasters.push((state, raster));
         }
         if !seen_states.contains("normal") {
-            self.layer_error(path, "按钮缺少 Normal 状态。请添加名为 Normal 的常态图层");
+            self.layer_error(
+                path,
+                anyhow!("按钮缺少 Normal 状态。请添加名为 Normal 的常态图层"),
+            );
         } else if self.options.profile.is_digest() && !has_visible_state {
-            self.layer_error(path, "Digest 按钮没有可见状态。请至少显示一个状态图层");
+            self.layer_error(
+                path,
+                anyhow!("Digest 按钮没有可见状态。请至少显示一个状态图层"),
+            );
         }
         if self.errors.len() != error_count {
             return Ok(None);

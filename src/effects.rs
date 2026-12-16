@@ -1,5 +1,4 @@
-use ag_psd::descriptor::{Descriptor, DescriptorValue, read_version_and_descriptor};
-use ag_psd::reader::PsdReader;
+use ag_psd::descriptor::{Descriptor, DescriptorValue};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
@@ -14,9 +13,8 @@ pub struct TextStroke {
 
 pub fn read_text_stroke(bytes: &[u8]) -> Result<Option<TextStroke>> {
     ensure!(bytes.len() <= 1024 * 1024, "图层样式描述过大");
-    crate::tysh::validate_effects(bytes)?;
-    let mut reader = PsdReader::new(&bytes[4..], None, None);
-    let effects = read_version_and_descriptor(&mut reader)?;
+    let descriptor = bytes.strip_prefix(&[0; 4]).context("图层样式版本无效")?;
+    let effects = crate::tysh::read_descriptor(descriptor).context("校验图层样式描述符")?;
     if !boolean(&effects, "masterFXSwitch", true)? {
         return Ok(None);
     }
@@ -83,23 +81,28 @@ fn read_stroke(stroke: &Descriptor, scale: f64) -> Result<TextStroke> {
     let Some(DescriptorValue::Descriptor(color)) = stroke.get("Clr ") else {
         bail!("缺少描边颜色");
     };
-    ensure!(color.class_id == "RGBC", "仅支持 RGB 描边颜色");
+    let [red, green, blue] = rgb_color(color).context("读取描边颜色")?;
+    Ok(TextStroke {
+        width,
+        opacity,
+        red,
+        green,
+        blue,
+    })
+}
+
+pub fn rgb_color(color: &Descriptor) -> Result<[u8; 3]> {
+    ensure!(color.class_id == "RGBC", "仅支持 RGB 颜色");
     let component = |channel| {
         let value = match color.get(channel) {
             Some(DescriptorValue::Double(value)) => *value,
             Some(DescriptorValue::Integer(value)) => f64::from(*value),
-            _ => bail!("描边颜色缺少 RGB 通道 {channel:?}"),
+            _ => bail!("缺少 RGB 通道 {channel:?}"),
         };
-        ensure!((0.0..=255.0).contains(&value), "描边颜色通道超出 RGB 范围");
+        ensure!((0.0..=255.0).contains(&value), "颜色通道超出 RGB 范围");
         Ok(value.round() as u8)
     };
-    Ok(TextStroke {
-        width,
-        opacity,
-        red: component("Rd  ")?,
-        green: component("Grn ")?,
-        blue: component("Bl  ")?,
-    })
+    Ok([component("Rd  ")?, component("Grn ")?, component("Bl  ")?])
 }
 
 fn boolean(descriptor: &Descriptor, key: &str, default: bool) -> Result<bool> {

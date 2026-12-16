@@ -21,16 +21,24 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $exe = Join-Path $PSScriptRoot 'psd2ui-headless.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    $exe = Join-Path $PSScriptRoot 'target\release\psd2ui-headless.exe'
+    $packageExe = Join-Path $PSScriptRoot 'target\x86_64-pc-windows-msvc\release\psd2ui-headless.exe'
+    $localExe = Join-Path $PSScriptRoot 'target\release\psd2ui-headless.exe'
+    if ((Test-Path -LiteralPath $packageExe -PathType Leaf) -and
+        (!(Test-Path -LiteralPath $localExe -PathType Leaf) -or
+         (Get-Item -LiteralPath $packageExe).LastWriteTimeUtc -ge (Get-Item -LiteralPath $localExe).LastWriteTimeUtc)) {
+        $exe = $packageExe
+    } else {
+        $exe = $localExe
+    }
 }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    throw 'psd2ui-headless.exe not found. Run cargo build --locked --release in the tool directory.'
+    throw 'psd2ui-headless.exe not found. Run OneClickPackage.cmd or cargo build --locked --release in the tool directory.'
 }
 if ($Mode -eq 'Export' -and ($PhotoCraft -or $AssetRoot)) {
     throw '-PhotoCraft and -AssetRoot apply only to -Mode Build.'
 }
-if ($Mode -eq 'Build' -and $Profile -notin @('auto', 'project-safe')) {
-    throw 'Build mode uses the project-safe profile.'
+if ($Mode -eq 'Build' -and $Profile -notin @('auto', 'project-safe', 'project-complete')) {
+    throw 'Build accepts project-safe or project-complete.'
 }
 if ($Profile -like 'digest-*' -and $Exclude) {
     throw '-Exclude cannot be used with a Digest profile.'
@@ -79,7 +87,7 @@ if (-not $Out -and ($Mode -eq 'Build' -or $Profile -eq 'project-complete')) {
 
 $arguments = @($Mode.ToLowerInvariant())
 if ($Out) { $arguments += @('--out', $Out) }
-if ($Mode -eq 'Export' -and $Profile -ne 'auto') { $arguments += @('--profile', $Profile.ToLowerInvariant()) }
+if ($Profile -ne 'auto') { $arguments += @('--profile', $Profile.ToLowerInvariant()) }
 if ($PhotoCraft) { $arguments += @('--photocraft', $PhotoCraft) }
 if ($AssetRoot) { $arguments += @('--asset-root', $AssetRoot) }
 if ($Recursive) { $arguments += '--recursive' }

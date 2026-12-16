@@ -92,6 +92,8 @@ enum Operation {
             help = "授权素材根；省略时使用每份布局所在目录"
         )]
         asset_root: Option<PathBuf>,
+        #[arg(long, value_parser = ["project-safe", "project-complete"], default_value = "project-safe", help = "新建稿使用的 Unity 导出档位")]
+        profile: String,
     },
     #[command(about = "恢复指定目录中中断的就地导出或拖放发布")]
     Recover {
@@ -247,9 +249,14 @@ fn run(cli: Cli) -> Result<bool> {
             out,
             photocraft,
             asset_root,
+            profile,
         } => {
             let executable = build::executable(photocraft.as_deref())?;
-            let profile = export::Profile::ProjectSafe;
+            let profile = if profile == "project-complete" {
+                export::Profile::ProjectComplete
+            } else {
+                export::Profile::ProjectSafe
+            };
             let options = common.options(profile);
             run_batch(
                 &common,
@@ -354,7 +361,7 @@ fn run_export(
         "export",
         ".psd",
         scan_profile,
-        |path, stage, bundle, filename, placement| {
+        |path, _stage, bundle, filename, placement| {
             let source = open_input(path, placement == PsdPlacement::Move)?;
             let bytes = read_open_file(&source, path, psd::MAX_FILE)?;
             let psd = psd::Psd::read(&bytes).context("解析 PSD")?;
@@ -372,8 +379,15 @@ fn run_export(
                 ..common.options(profile)
             };
             let requests = photoshop::Requests::default();
-            let mut result =
-                export::digest_with_rendering(&psd, bundle, filename, &options, &requests, None);
+            let render_requests = use_photoshop.then_some(&requests);
+            let mut result = export::digest_with_rendering(
+                &psd,
+                bundle,
+                filename,
+                &options,
+                render_requests,
+                None,
+            );
             let mut fallback_reason = None;
             if requested.is_none() && !profile.is_complete() {
                 fallback_reason = match &result {
@@ -400,25 +414,40 @@ fn run_export(
                         ..common.options(profile)
                     };
                     result = export::digest_with_rendering(
-                        &psd, bundle, filename, &options, &requests, None,
+                        &psd,
+                        bundle,
+                        filename,
+                        &options,
+                        render_requests,
+                        None,
                     );
                 }
             }
-            let native_rendered = result.is_err() && use_photoshop && !requests.is_empty();
-            if native_rendered {
-                let renderer = photoshop::render(&bytes, stage, &requests)
-                    .context("离线导出失败后尝试 Photoshop 渲染")?;
-                reset_bundle(bundle)?;
-                result = export::digest_with_rendering(
-                    &psd,
-                    bundle,
-                    filename,
-                    &options,
-                    &requests,
-                    Some(&renderer),
-                );
-            }
-            let stats = result?;
+            let (stats, native_rendered) = match result {
+                Err(offline_error)
+                    if offline_error
+                        .downcast_ref::<export::LayerErrors>()
+                        .is_some_and(export::LayerErrors::can_render_with_photoshop) =>
+                {
+                    let stats = (|| {
+                        let renderer = photoshop::render(&bytes, &requests)?;
+                        reset_bundle(bundle)?;
+                        export::digest_with_rendering(
+                            &psd,
+                            bundle,
+                            filename,
+                            &options,
+                            None,
+                            Some(&renderer),
+                        )
+                    })()
+                    .with_context(|| {
+                        format!("离线导出失败：{offline_error:#}\n  Photoshop 回退失败")
+                    })?;
+                    (stats, true)
+                }
+                result => (result?, false),
+            };
             if placement == PsdPlacement::Copy {
                 fs::write(bundle.join(filename), &bytes).context("写入 PSD")?;
             }

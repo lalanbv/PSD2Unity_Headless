@@ -1,6 +1,26 @@
-# PSD2UI Headless（Rust）
+# PSD2Unity Headless
 
-PSD2UI Headless 优先离线读取已有 PSD。Windows 上可用本机 Photoshop 渲染离线导出无法复现的图层。从零建稿由 Rust 驱动本机 **PhotoCraft CLI**，生成分层 PSD，再从保存后的 PSD 导出 Unity 文件。
+PSD2Unity Headless 是一个用 Rust 编写的命令行工具，将设计师交付的分层 PSD 转换为 Unity 导入器使用的结构 JSON、切图和字体清单。已有稿件优先离线导出，Windows 上可由本机 Photoshop COM 渲染部分复杂图层。新稿可从布局 JSON 和素材出发，通过本机 **PhotoCraft CLI** 生成可编辑 PSD，再从保存后的 PSD 导出 Unity 文件。
+
+| 任务 | 命令 | 适用场景 |
+| --- | --- | --- |
+| 导出已有 PSD | `export` | 批量生成 Unity 导入包，可选择项目档或 Photoshop Digest 兼容档。 |
+| Windows 拖放 | `drop` | 将 PSD 或目录拖到 EXE，按源目录的稿件数量就地出包或归档。 |
+| 生成分层 PSD | `build` | 使用布局、图片和系统字体生成可编辑稿件，同时出 Unity 包和预览。 |
+| 验收导出包 | `verify` | 用同一源 PSD 的真实 Digest 包逐项比对结构、字体和切图。 |
+| 恢复中断的发布 | `recover` | 在目标目录中恢复旧产物或完成发布清理。 |
+
+## 下载与运行
+
+从发布页下载 Windows x64 ZIP 并完整解压。包内包含 `psd2ui-headless.exe`、PowerShell 启动器、说明和合成示例。离线导出只需 EXE 和受支持的 PSD。PhotoCraft CLI、Photoshop 和 Unity 导入器需在对应流程中单独准备。[GitHub Releases](https://github.com/lalanbv/PSD2Unity_Headless/releases/latest)
+
+下载同名的 `.zip.sha256` 文件后，在下载目录比较 ZIP 的实际 SHA-256 和发布值。命令输出 `True` 表示两者一致。
+
+```powershell
+$zip = '.\PSD2UI-Headless-0.1.16-win-x64.zip'
+$expected = (Get-Content -LiteralPath "$zip.sha256" -TotalCount 1).Split(' ')[0]
+(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
+```
 
 ## 交给远程执行
 
@@ -8,7 +28,7 @@ PSD2UI Headless 优先离线读取已有 PSD。Windows 上可用本机 Photoshop
 
 ## 快速开始
 
-在工具目录打开 PowerShell。有成品 `psd2ui-headless.exe` 可直接使用。从源码编译用 `cargo build --locked --release`（Rust ≥ 1.88）。`Invoke-Psd2Ui.ps1` 自动寻找同目录或 `target/release/` 下的 EXE。离线导出已有 PSD 可直接读取文档中的像素和文字数据。生成新 PSD 时需要 PhotoCraft 和布局指定的系统字体。
+在工具目录打开 PowerShell。有成品 `psd2ui-headless.exe` 可直接使用。从源码编译用 `cargo build --locked --release`（Rust ≥ 1.88）。`Invoke-Psd2Ui.ps1` 优先使用同目录的 EXE。在源码目录运行时，从普通构建和一键打包的构建产物中使用较新的 EXE。离线导出已有 PSD 可直接读取文档中的像素和文字数据。生成新 PSD 时需要 PhotoCraft 和布局指定的系统字体。
 
 在 Windows x64 的源码目录运行 `OneClickPackage.cmd` 可生成 ZIP 及 SHA-256 校验文件，输出在 `release/` 下。
 
@@ -79,7 +99,7 @@ Windows 建稿每请求最多 90 秒，单稿 PhotoCraft 会话最多 300 秒。
 
 ## Digest 对照与验收
 
-命令行 `export` 默认按输入自动选档，PowerShell 启动器对应 `-Profile auto`。含项目组件的稿件使用 `project-complete`，其他稿件先用 `project-safe`，遇到图层兼容错误或缺少导出层时用 `project-complete` 重试。需要指定规则时用 `--profile`（PowerShell 对应 `-Profile`）。`build` 使用 `project-safe`。
+命令行 `export` 默认按输入自动选档，PowerShell 启动器对应 `-Profile auto`。含项目组件的稿件使用 `project-complete`，其他稿件先用 `project-safe`，遇到图层兼容错误或缺少导出层时用 `project-complete` 重试。需要指定规则时用 `--profile`（PowerShell 对应 `-Profile`）。`build` 默认使用 `project-safe`。从 0.1.16 起可加 `--profile project-complete` 或 `-Profile project-complete` 直接生成保留 PSD 坐标的项目包。
 
 | 档位 | 使用场景 | 导出规则 |
 | --- | --- | --- |
@@ -92,7 +112,9 @@ Windows 建稿每请求最多 90 秒，单稿 PhotoCraft 会话最多 300 秒。
 
 显式选择 `project-complete` 时，EXE 需要新的 `--out` 目录，将每份物理 PSD 发布到独立子目录。PowerShell 启动器省略 `-Out` 时会在工具目录的 `runs/` 下创建独立批次。默认档自动选中 `project-complete` 时，仍按所用入口的目录规则发布。
 
-从 0.1.12 开始，Windows 自动档和拖放先尝试离线导出。离线切图遇到需要 Photoshop 渲染的矢量、剪贴、图层效果或混合图层时，会用本机 Photoshop COM 处理临时 PSD 副本。命令行可传 `--offline`（PowerShell 对应 `-Offline`）全程离线。手动选择 `project-complete` 时，可加 `--photoshop`（`-Photoshop`）启用相同的渲染回退。在自动档显式传 `--photoshop` 时，命令行 `export` 会直接按 `project-complete` 检查图层。回执以 `photoshopLayerRendering: "used"` 记录是否调用 Photoshop，Photoshop 暂时忙碌而拒绝 COM 调用时最多重试 30 秒。使用同一 Photoshop 实例的批次请依次执行。
+`project-complete` 可离线导出纯 RGB 颜色填充且关闭矢量描边的独立形状层。工具校验 PSD 中保存的颜色和透明度像素，按画布边界裁切并应用图层不透明度，回执用 `vector_shape_cache` 记录使用缓存的图层。
+
+Windows 自动档和拖放先尝试离线导出。该稿的全部图层错误均可通过原生渲染处理时，工具才调用本机 Photoshop COM 处理临时 PSD 副本。命令行可传 `--offline`（PowerShell 对应 `-Offline`）全程离线。手动选择 `project-complete` 时，可加 `--photoshop`（`-Photoshop`）启用相同的渲染回退。在自动档显式传 `--photoshop` 时，命令行 `export` 会直接按 `project-complete` 检查图层。回执以 `photoshopLayerRendering: "used"` 记录是否调用 Photoshop。Photoshop 忙碌而拒绝 COM 调用时最多重试 30 秒。COM 类未注册时会报告 HRESULT 和启动提示。调用失败或超时时会保留离线导出的原始图层错误，并报告 Photoshop 驱动最后到达的阶段。超时后会终止本次导出的驱动进程，Photoshop 会话由用户管理。使用同一 Photoshop 实例的批次请依次执行。
 
 ```powershell
 .\Invoke-Psd2Ui.ps1 -NoDialog -Profile project-complete -Photoshop -InputPath 'D:\UI' -Recursive -Out 'D:\Bundles\project-complete-1'
@@ -115,10 +137,11 @@ Windows 建稿每请求最多 90 秒，单稿 PhotoCraft 会话最多 300 秒。
 
 | 字段 | 说明 |
 | --- | --- |
-| `version`、`layers` | 固定 `version: 1`，画布固定 `1920×1080 / 72 PPI`。`layers` 和组内 `children` 都按**底→顶**排列；输出结构按 Digest 的**顶→底**遍历。 |
+| `canvas` | 策划给出尺寸时填 `{"width":1440,"height":3200}`，宽高须同时填写，均为正整数。只有方向时用 `{"orientation":"portrait"}` 生成 1080×1920 或 `{"orientation":"landscape"}` 生成 1920×1080。可同时填方向和相符的宽高。方稿仅填宽高。每稿单独排版和校验，坐标、字号、切图按实际像素输入。 |
+| `version`、`layers` | 固定 `version: 1`。省略 `canvas` 时用横版 1920×1080、72 PPI。`layers` 和组内 `children` 都按**底→顶**排列；输出结构按 Digest 的**顶→底**遍历。 |
 | `kind: "group"` | 元素归各自部件组。`Btn…=Button` 的直接子层仅用 `Normal`、`Highlighted`、`Pressed`、`Disabled`；默认只显示 `Normal`，隐藏状态也导出。 |
 | `kind: "image"` | `name`、`asset`、`x`、`y`；PNG/JPEG，只读授权根内相对路径，拒绝绝对路径、`..` 和解析到根外的链接。`x/y` 是图像左上整数坐标。可选 `size: [宽,高]` 显式缩放；清单记录输入、输出尺寸、过滤算法及是否非等比。仙剑用等比、经确认的裁切或九宫格素材；清单记录不等于视觉合格。 |
-| `kind: "text"` | 放到所属组的 `text` 子组，命名 `Txt…=Text`，填 `text`、`x`、`y`、`size`、`color: "#RRGGBB"`。可选 `box: [宽,高]` 时 `x/y` 是文字框左上角；没有 `box` 时 `y` 是点文字基线。支持 `tracking`（千分之一 em）和 `leading`（pt），回读核对。 |
+| `kind: "text"` | 放到所属组的 `text` 子组，普通文案命名 `Txt…=Text`，实际输入用 `UInput…=Text` 并在导入蓝图指定值或提示。填 `text`、`x`、`y`、`size`、`color: "#RRGGBB"`。可选 `box: [宽,高]` 时 `x/y` 是文字框左上角；没有 `box` 时 `y` 是点文字基线。支持 `tracking`（千分之一 em）和 `leading`（pt），回读核对。 |
 | 字体 | 可填 `font` 的 **PostScript 名**。省略时含汉字用 `MicrosoftYaHei`，其他用 `ArialMT`；粗体请显式指定字体。引擎报告找不到字体或 PSD 回读到的字体名不符时拒绝出包。仍需人工检查字形覆盖。 |
 | `visible`、`previewOnly` | `visible: false` 控制 PSD 显隐。`previewOnly: true` 将图层保留在 PSD 并排除于本次建稿的 Unity 导出。后续通过 `export` 重新导出时，可通过 `--exclude '父组/原始层名'` 继续排除这些图层。 |
 
@@ -126,8 +149,9 @@ Windows 建稿每请求最多 90 秒，单稿 PhotoCraft 会话最多 300 秒。
 
 ## 出包与兼容范围
 
-- 每稿输出 `<稿名>/<稿名>.psd`、`<稿名>.psd-structure.json`、有切图时的 `<稿名>.psd-assets/`、有文字时的 `<稿名>.psd-fonts.txt`，以及 `export-manifest.json`。`build` 另输出 `<稿名>.png`，替代 `0.1.0` 的 `.preview.png`。生成 PSD 的内容层补到全画布，回读核对 RGBA、原生文字块、层序、内嵌合成图和 `480×270` JPEG 缩略图。`export` 保留原稿字节，不会把不符合制作规范的旧 PSD 改成合规稿。重编辑并另存后请检查最终 PSD，不能沿用旧回执。
+- 每稿输出 `<稿名>/<稿名>.psd`、`<稿名>.psd-structure.json`、有切图时的 `<稿名>.psd-assets/`、有文字时的 `<稿名>.psd-fonts.txt`，以及 `export-manifest.json`。`build` 另输出 `<稿名>.png`，替代 `0.1.0` 的 `.preview.png`。生成 PSD 的内容层补到全画布，回读核对 RGBA、原生文字块、层序、内嵌合成图和 `480×270` JPEG 缩略图。按实际画幅等比居中补白，回执 `details.writer.canvas` 记录建稿尺寸。`export` 保留原稿字节，不会把不符合制作规范的旧 PSD 改成合规稿。重编辑并另存后请检查最终 PSD，不能沿用旧回执。
 - 普通 `=PNG`、简单图组、单样式 `=Text`、`=Button` 及 `anchor/pivot` 可导出。仅 PNG/JPG 切图的最终路径段去一个大小写敏感的 `Img`，节点名、上层目录、`c_` 和 `Array` 不改。`=JPG` 使用白底以及近似质量映射，不保证与 Photoshop 相同。
+- 涉及底图的 Photoshop 混合层会对比前后两次渲染，生成独立的叠加切图。两次都完全透明的位置写为 RGBA(0,0,0,0)，避免不可见的随机颜色影响文件哈希和查重。
 - 普通混合、无图层效果的像素层支持填充不透明度（`iOpa`）和普通像素蒙版。导出先按像素 Alpha、图层和填充不透明度、蒙版覆盖率计算透明度，再按可见范围裁切。普通像素蒙版支持密度、启用状态和边界外默认值，PSD 保留原始设置。
 - 两个项目档默认导出可见且有 `=PNG` 等导出标记的参考层。旧参数 `--include-references`（`-IncludeReferences`）仍可使用。仅用于预览的图层可用 `--exclude`（`-Exclude`）按完整层路径排除，每个路径都要在**每份** PSD 唯一匹配。终端和回执会列出跳过的可见参考层。切图文件按规则编号，节点字段名保留。
 - 从 0.1.9 起，项目安全档和改名 JSX 兼容档支持保留按钮源图名。状态组只有一张可见的、带 `=PNG` 标记的图片层时，按普通切图规则生成文件名。例如 `BtnClose=Button → Normal → c_close=PNG` 导出 `BtnClose/normal/c_close.png`，JSON 节点仍为 `BtnClose`。`options.buttonStates` 保留原状态表，`options.buttonStatePaths` 记录各状态在切图目录下的完整相对路径，含 `.png`。直接状态像素层、多图合成状态和原版 `digest-jsxbin` 兼容档沿用 `BtnClose--normal.png` 等路径。项目安全档仍支持有可见像素的单层 `=Button`，状态边界不一致时按绝对坐标补到同一框。
